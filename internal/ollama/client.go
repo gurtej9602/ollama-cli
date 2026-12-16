@@ -112,6 +112,38 @@ func (c *Client) ListModels(ctx context.Context) ([]string, error) {
 	return names, nil
 }
 
+// DeleteModel permanently removes a local model from Ollama via DELETE /api/delete.
+func (c *Client) DeleteModel(ctx context.Context, model string) error {
+	payload := map[string]string{
+		"model": model,
+		"name":  model,
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("failed to marshal delete request: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.host+"/api/delete", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("cannot reach ollama at %s: %w", c.host, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound {
+		return fmt.Errorf("model %q was not found on this machine", model)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("ollama returned HTTP %d while deleting %q", resp.StatusCode, model)
+	}
+	return nil
+}
+
 // StreamChat sends messages to Ollama and calls onChunk for each streamed token.
 // Returns the full concatenated response string.
 func (c *Client) StreamChat(ctx context.Context, messages []Message, systemPrompt string, onChunk func(string)) (string, error) {

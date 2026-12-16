@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"github.com/gurtej9602/ollama-cli/internal/state"
 	"github.com/gurtej9602/ollama-cli/internal/tui"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -12,6 +13,12 @@ var chatCmd = &cobra.Command{
 	Long:  `Start a streaming, interactive chat session with your local Ollama model.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		model := viper.GetString("model")
+		if cmd.Flags().Changed("model") {
+			_ = state.SaveLastModel(model)
+		} else if last := state.GetLastModel(); last != "" {
+			model = last
+		}
+
 		host := viper.GetString("host")
 		systemPrompt := viper.GetString("system_prompt")
 

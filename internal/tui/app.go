@@ -17,6 +17,7 @@ import (
 	"github.com/charmbracelet/glamour"
 	"github.com/charmbracelet/lipgloss"
 	ollamaclient "github.com/gurtej9602/ollama-cli/internal/ollama"
+	"github.com/gurtej9602/ollama-cli/internal/state"
 	"github.com/gurtej9602/ollama-cli/internal/tools"
 )
 
@@ -56,6 +57,11 @@ type (
 	errMsg        error  // any error
 	connectedMsg  struct{}
 	listModelsMsg []string
+	deleteModelMsg struct {
+		model     string
+		remaining []string
+		err       error
+	}
 )
 
 // cmdResultMsg wraps a captured shell/command result + whether it was a launcher.
@@ -84,6 +90,9 @@ const (
 	stateCmdApproval // waiting for user to approve running a command
 	stateRunningCmd  // a shell command is currently executing (captured)
 	statePastedCollapse // user pasted large text/code block, waiting for submission approval
+	stateModelSelect    // interactive /models picker
+	stateResumeSelect   // interactive /resume picker
+	stateRemoveConfirm  // waiting for user to confirm deleting a model
 )
 
 // ── Model ─────────────────────────────────────────────────────────────────────
@@ -106,6 +115,8 @@ type model struct {
 	// command approval
 	pendingCmd        string
 	pendingIsLauncher bool
+	// model deletion confirmation
+	pendingRemoveModel string
 	// large paste collapse approval
 	pendingPastedText string
 	pendingLineCount  int
@@ -113,6 +124,12 @@ type model struct {
 	// project context
 	projectRoot string
 	modelList   []string
+	modelCursor int
+	// session persistence & /resume
+	sessionID        string
+	sessionCreatedAt time.Time
+	resumeList       []state.Session
+	resumeCursor     int
 	// input history (shell-style ↑/↓ navigation)
 	inputHistory []string
 	historyIdx   int // -1 = not navigating
@@ -156,9 +173,11 @@ func newModel(cfg Config) (*model, error) {
 		viewport:      vp,
 		input:         ta,
 		currentResp:   &strings.Builder{},
-		historyIdx:    -1,
-		startTime:     time.Now(),
-		aliases:       make(map[string]string),
+		historyIdx:       -1,
+		startTime:        time.Now(),
+		aliases:          make(map[string]string),
+		sessionID:        state.NewSessionID(),
+		sessionCreatedAt: time.Now(),
 	}
 	m.updateRenderer()
 	return m, nil
@@ -267,6 +286,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case connectedMsg:
 		m.state = stateReady
+		_ = state.SaveLastModel(m.cfg.Model)
 		welcome := fmt.Sprintf("%s  Connected to Ollama  %s\n%s\n",
 			successStyle.Render("✓"),
 			modelBadgeStyle.Render("▸ "+m.cfg.Model),
@@ -339,6 +359,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		m.refreshViewport()
 		m.viewport.GotoBottom()
+		m.persistSession()
 
 	// ── Command result: show output, feed errors back to LLM ─────────────────
 	case cmdResultMsg:
@@ -415,18 +436,39 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// ── Model list ────────────────────────────────────────────────────────────
 	case listModelsMsg:
 		m.modelList = []string(msg)
-		var sb strings.Builder
-		sb.WriteString("## Available Models\n\n")
-		sb.WriteString("| # | Model |\n|---|----------|\n")
-		for i, name := range msg {
-			active := ""
-			if name == m.cfg.Model {
-				active = " ✓"
-			}
-			sb.WriteString(fmt.Sprintf("| %d | `%s`%s |\n", i+1, name, active))
+		if len(m.modelList) == 0 {
+			m.history = append(m.history, hintStyle.Render("No local models found. Run: ollama pull llama3.2\n"))
+			m.refreshViewport()
+			m.viewport.GotoBottom()
+			return m, tea.Batch(cmds...)
 		}
-		sb.WriteString("\n_Switch with_ `/model <name>` _or_ `/model <number>`_._\n")
-		m.history = append(m.history, m.renderMD(sb.String()))
+		m.modelCursor = 0
+		for i, name := range m.modelList {
+			if name == m.cfg.Model {
+				m.modelCursor = i
+				break
+			}
+		}
+		m.state = stateModelSelect
+		m.refreshViewport()
+		m.viewport.GotoBottom()
+
+	case deleteModelMsg:
+		m.state = stateReady
+		if msg.err != nil {
+			m.history = append(m.history, errorStyle.Render(fmt.Sprintf("✗ Failed to delete %s: %s\n", msg.model, msg.err.Error())))
+		} else {
+			m.modelList = msg.remaining
+			m.history = append(m.history, successStyle.Render(fmt.Sprintf("✓ Permanently deleted model %q from your computer.\n", msg.model)))
+			if msg.model == m.cfg.Model {
+				if len(msg.remaining) > 0 {
+					m.switchModel(msg.remaining[0])
+				} else {
+					_ = state.ClearLastModel()
+					m.history = append(m.history, hintStyle.Render("⚠ No local models remaining. Pull one with: ollama pull llama3.2\n"))
+				}
+			}
+		}
 		m.refreshViewport()
 		m.viewport.GotoBottom()
 
@@ -441,6 +483,173 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// ── Key events ────────────────────────────────────────────────────────────
 	case tea.KeyMsg:
 		switch m.state {
+
+		case stateRemoveConfirm:
+			switch strings.ToLower(msg.String()) {
+			case "y":
+				target := m.pendingRemoveModel
+				m.pendingRemoveModel = ""
+				m.state = stateRunningCmd
+				m.history = append(m.history, hintStyle.Render(fmt.Sprintf("🗑 Deleting model %s...\n", target)))
+				m.refreshViewport()
+				m.viewport.GotoBottom()
+				client := m.client
+				return m, tea.Batch(m.spinner.Tick, func() tea.Msg {
+					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+					defer cancel()
+					if err := client.DeleteModel(ctx, target); err != nil {
+						return deleteModelMsg{model: target, err: err}
+					}
+					remaining, _ := client.ListModels(ctx)
+					return deleteModelMsg{model: target, remaining: remaining}
+				})
+			case "n", tea.KeyEsc.String(), tea.KeyCtrlC.String():
+				m.pendingRemoveModel = ""
+				m.state = stateReady
+				m.history = append(m.history, hintStyle.Render("Model deletion cancelled.\n"))
+				m.refreshViewport()
+				m.viewport.GotoBottom()
+				return m, tea.Batch(cmds...)
+			}
+			return m, tea.Batch(cmds...)
+
+		case stateResumeSelect:
+			switch msg.Type {
+			case tea.KeyCtrlC, tea.KeyEsc:
+				m.state = stateReady
+				m.history = append(m.history, hintStyle.Render("Resume cancelled.\n"))
+				m.refreshViewport()
+				m.viewport.GotoBottom()
+				return m, tea.Batch(cmds...)
+			case tea.KeyUp:
+				if len(m.resumeList) > 0 {
+					m.resumeCursor = (m.resumeCursor - 1 + len(m.resumeList)) % len(m.resumeList)
+					m.refreshViewport()
+					m.viewport.GotoBottom()
+				}
+				return m, tea.Batch(cmds...)
+			case tea.KeyDown:
+				if len(m.resumeList) > 0 {
+					m.resumeCursor = (m.resumeCursor + 1) % len(m.resumeList)
+					m.refreshViewport()
+					m.viewport.GotoBottom()
+				}
+				return m, tea.Batch(cmds...)
+			case tea.KeyEnter:
+				if m.resumeCursor >= 0 && m.resumeCursor < len(m.resumeList) {
+					m.resumeSession(m.resumeList[m.resumeCursor])
+				}
+				m.state = stateReady
+				m.refreshViewport()
+				m.viewport.GotoBottom()
+				return m, tea.Batch(cmds...)
+			}
+			switch strings.ToLower(msg.String()) {
+			case "q":
+				m.state = stateReady
+				m.history = append(m.history, hintStyle.Render("Resume cancelled.\n"))
+				m.refreshViewport()
+				m.viewport.GotoBottom()
+				return m, tea.Batch(cmds...)
+			case "k":
+				if len(m.resumeList) > 0 {
+					m.resumeCursor = (m.resumeCursor - 1 + len(m.resumeList)) % len(m.resumeList)
+					m.refreshViewport()
+					m.viewport.GotoBottom()
+				}
+				return m, tea.Batch(cmds...)
+			case "j":
+				if len(m.resumeList) > 0 {
+					m.resumeCursor = (m.resumeCursor + 1) % len(m.resumeList)
+					m.refreshViewport()
+					m.viewport.GotoBottom()
+				}
+				return m, tea.Batch(cmds...)
+			default:
+				if len(msg.String()) == 1 {
+					ch := msg.String()[0]
+					if ch >= '1' && ch <= '9' {
+						idx := int(ch - '1')
+						if idx < len(m.resumeList) {
+							m.resumeSession(m.resumeList[idx])
+							m.state = stateReady
+							m.refreshViewport()
+							m.viewport.GotoBottom()
+							return m, tea.Batch(cmds...)
+						}
+					}
+				}
+			}
+			return m, tea.Batch(cmds...)
+
+		case stateModelSelect:
+			switch msg.Type {
+			case tea.KeyCtrlC, tea.KeyEsc:
+				m.state = stateReady
+				m.history = append(m.history, hintStyle.Render("Model selection cancelled.\n"))
+				m.refreshViewport()
+				m.viewport.GotoBottom()
+				return m, tea.Batch(cmds...)
+			case tea.KeyUp:
+				if len(m.modelList) > 0 {
+					m.modelCursor = (m.modelCursor - 1 + len(m.modelList)) % len(m.modelList)
+					m.refreshViewport()
+					m.viewport.GotoBottom()
+				}
+				return m, tea.Batch(cmds...)
+			case tea.KeyDown:
+				if len(m.modelList) > 0 {
+					m.modelCursor = (m.modelCursor + 1) % len(m.modelList)
+					m.refreshViewport()
+					m.viewport.GotoBottom()
+				}
+				return m, tea.Batch(cmds...)
+			case tea.KeyEnter:
+				if m.modelCursor >= 0 && m.modelCursor < len(m.modelList) {
+					m.switchModel(m.modelList[m.modelCursor])
+				}
+				m.state = stateReady
+				m.refreshViewport()
+				m.viewport.GotoBottom()
+				return m, tea.Batch(cmds...)
+			}
+			switch strings.ToLower(msg.String()) {
+			case "q":
+				m.state = stateReady
+				m.history = append(m.history, hintStyle.Render("Model selection cancelled.\n"))
+				m.refreshViewport()
+				m.viewport.GotoBottom()
+				return m, tea.Batch(cmds...)
+			case "k":
+				if len(m.modelList) > 0 {
+					m.modelCursor = (m.modelCursor - 1 + len(m.modelList)) % len(m.modelList)
+					m.refreshViewport()
+					m.viewport.GotoBottom()
+				}
+				return m, tea.Batch(cmds...)
+			case "j":
+				if len(m.modelList) > 0 {
+					m.modelCursor = (m.modelCursor + 1) % len(m.modelList)
+					m.refreshViewport()
+					m.viewport.GotoBottom()
+				}
+				return m, tea.Batch(cmds...)
+			default:
+				if len(msg.String()) == 1 {
+					ch := msg.String()[0]
+					if ch >= '1' && ch <= '9' {
+						idx := int(ch - '1')
+						if idx < len(m.modelList) {
+							m.switchModel(m.modelList[idx])
+							m.state = stateReady
+							m.refreshViewport()
+							m.viewport.GotoBottom()
+							return m, tea.Batch(cmds...)
+						}
+					}
+				}
+			}
+			return m, tea.Batch(cmds...)
 
 		// ── Command approval ──
 		case stateCmdApproval:
@@ -499,6 +708,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.history = append(m.history, userLabelStyle.Render("You")+ts+" "+previewDisplay+"\n")
 				m.history = append(m.history, assistantLabelStyle.Render("🦙 Ollama")+"\n")
 				m.messages = append(m.messages, ollamaclient.Message{Role: "user", Content: inputForLLM})
+				m.persistSession()
 				m.currentResp.Reset()
 				m.refreshViewport()
 				m.viewport.GotoBottom()
@@ -630,6 +840,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.history = append(m.history, userLabelStyle.Render("You")+ts+" "+input+"\n")
 				m.history = append(m.history, assistantLabelStyle.Render("🦙 Ollama")+"\n")
 				m.messages = append(m.messages, ollamaclient.Message{Role: "user", Content: inputForLLM})
+				m.persistSession()
 				m.currentResp.Reset()
 				m.refreshViewport()
 				m.viewport.GotoBottom()
@@ -698,6 +909,15 @@ func (m model) View() string {
 	case statePastedCollapse:
 		status = toolStyle.Render("📋 Send Pasted Text?") +
 			hintStyle.Render(fmt.Sprintf("   [%d lines, %d chars] Y=Send • E=Edit • C=Cancel", m.pendingLineCount, m.pendingCharCount))
+	case stateModelSelect:
+		status = toolStyle.Render("🤖 Select Default Model") +
+			hintStyle.Render("   ↑/↓ move  •  Enter select  •  1-9 quick pick  •  Esc cancel")
+	case stateResumeSelect:
+		status = toolStyle.Render("💬 Resume Conversation") +
+			hintStyle.Render("   ↑/↓ move  •  Enter resume  •  1-9 quick pick  •  Esc cancel")
+	case stateRemoveConfirm:
+		status = errorStyle.Render(fmt.Sprintf("🗑 Delete %q?", m.pendingRemoveModel)) +
+			hintStyle.Render("   Y to permanently delete  •  N or Esc to cancel")
 	case stateError:
 		status = errorStyle.Render("✗ " + m.errorMsg)
 	}
@@ -736,7 +956,133 @@ func (m *model) refreshViewport() {
 	if m.state == stateStreaming && m.currentResp.Len() > 0 {
 		sb.WriteString(m.renderMD(m.currentResp.String()))
 	}
+	if m.state == stateModelSelect && len(m.modelList) > 0 {
+		sb.WriteString(m.renderModelPicker())
+	}
+	if m.state == stateResumeSelect && len(m.resumeList) > 0 {
+		sb.WriteString(m.renderResumePicker())
+	}
 	m.viewport.SetContent(sb.String())
+}
+
+func (m *model) renderResumePicker() string {
+	var sb strings.Builder
+	sb.WriteString("\n" + toolStyle.Render("Saved Conversations (select to resume):") + "\n")
+	for i, s := range m.resumeList {
+		cursor := "  "
+		if i == m.resumeCursor {
+			cursor = modelBadgeStyle.Render("▸ ")
+		}
+		meta := hintStyle.Render(fmt.Sprintf(" (%d msgs • %s • %s)", len(s.Messages), s.Model, s.UpdatedAt.Local().Format("2006-01-02 15:04")))
+		line := fmt.Sprintf("%s%d. %s%s\n", cursor, i+1, s.Title, meta)
+		if i == m.resumeCursor {
+			sb.WriteString(successStyle.Render(line))
+		} else {
+			sb.WriteString(line)
+		}
+	}
+	sb.WriteString(hintStyle.Render("   ↑/↓ to navigate • Enter or 1-9 to resume • Esc to cancel\n"))
+	return sb.String()
+}
+
+func (m *model) persistSession() {
+	if len(m.messages) == 0 {
+		return
+	}
+	if m.sessionID == "" {
+		m.sessionID = state.NewSessionID()
+		m.sessionCreatedAt = time.Now()
+	}
+	msgs := make([]state.ChatMessage, len(m.messages))
+	for i, msg := range m.messages {
+		msgs[i] = state.ChatMessage{Role: msg.Role, Content: msg.Content}
+	}
+	_ = state.SaveSession(state.Session{
+		ID:          m.sessionID,
+		Model:       m.cfg.Model,
+		ProjectRoot: m.projectRoot,
+		CreatedAt:   m.sessionCreatedAt,
+		UpdatedAt:   time.Now(),
+		Messages:    msgs,
+	})
+}
+
+func (m *model) resumeSession(s state.Session) {
+	m.sessionID = s.ID
+	m.sessionCreatedAt = s.CreatedAt
+	m.projectRoot = s.ProjectRoot
+	m.messages = make([]ollamaclient.Message, 0, len(s.Messages))
+	m.lastAssistant = ""
+
+	if s.Model != "" && s.Model != m.cfg.Model {
+		m.client.SetModel(s.Model)
+		m.cfg.Model = s.Model
+		_ = state.SaveLastModel(s.Model)
+	}
+
+	banner := successStyle.Render(fmt.Sprintf("↺ Resumed: %s", s.Title)) +
+		hintStyle.Render(fmt.Sprintf(" (%d messages • %s)\n\n", len(s.Messages), s.Model))
+	m.history = []string{banner}
+
+	for _, msg := range s.Messages {
+		m.messages = append(m.messages, ollamaclient.Message{Role: msg.Role, Content: msg.Content})
+		switch msg.Role {
+		case "user":
+			m.history = append(m.history, userLabelStyle.Render("You")+" "+msg.Content+"\n")
+		case "assistant":
+			m.lastAssistant = msg.Content
+			m.history = append(m.history, assistantLabelStyle.Render("🦙 Ollama")+"\n"+m.renderMD(msg.Content))
+		}
+	}
+}
+
+func (m *model) renderModelPicker() string {
+	var sb strings.Builder
+	sb.WriteString("\n" + toolStyle.Render("Available Models (select to set active & default):") + "\n")
+	for i, name := range m.modelList {
+		cursor := "  "
+		if i == m.modelCursor {
+			cursor = modelBadgeStyle.Render("▸ ")
+		}
+		active := ""
+		if name == m.cfg.Model {
+			active = successStyle.Render(" (current)")
+		}
+		line := fmt.Sprintf("%s%d. %s%s\n", cursor, i+1, name, active)
+		if i == m.modelCursor {
+			sb.WriteString(successStyle.Render(line))
+		} else {
+			sb.WriteString(line)
+		}
+	}
+	sb.WriteString(hintStyle.Render("   ↑/↓ to navigate • Enter or 1-9 to switch • Esc to cancel\n"))
+	return sb.String()
+}
+
+func (m *model) switchModel(name string) {
+	m.client.SetModel(name)
+	m.cfg.Model = name
+	_ = state.SaveLastModel(name)
+	m.history = append(m.history, successStyle.Render(fmt.Sprintf("✓ Switched to: %s (saved as default)\n", name)))
+}
+
+func (m *model) switchModelByArg(arg string) {
+	arg = strings.TrimSpace(arg)
+	if idx, err := strconv.Atoi(arg); err == nil {
+		if len(m.modelList) == 0 {
+			m.history = append(m.history, errorStyle.Render("Run /models first.\n"))
+			m.refreshViewport()
+			return
+		}
+		if idx < 1 || idx > len(m.modelList) {
+			m.history = append(m.history, errorStyle.Render(fmt.Sprintf("Choose 1–%d.\n", len(m.modelList))))
+			m.refreshViewport()
+			return
+		}
+		arg = m.modelList[idx-1]
+	}
+	m.switchModel(arg)
+	m.refreshViewport()
 }
 
 func (m *model) renderMD(raw string) string {
@@ -762,8 +1108,10 @@ func (m *model) handleSlash(input string) []tea.Cmd {
 ### Chat & Model
 | Command | Description |
 |---|---|
-| ` + "`/models`" + ` | List all locally available models |
+| ` + "`/models`" + ` | Interactive model selector (sets active & default) |
 | ` + "`/model <name>`" + ` | Switch to a specific model by name or number |
+| ` + "`/remove [name]`" + ` | Permanently delete a local Ollama model (with confirmation) |
+| ` + "`/resume`" + ` | Browse and resume any previous conversation |
 | ` + "`/clear`" + ` | Clear conversation history |
 | ` + "`/retry`" + ` | Regenerate the last AI response |
 | ` + "`/system <text>`" + ` | Set system prompt |
@@ -814,10 +1162,60 @@ LLM which identifies the root cause and provides corrected code.
 	case "/clear":
 		m.messages = nil
 		m.projectRoot = ""
+		m.sessionID = state.NewSessionID()
+		m.sessionCreatedAt = time.Now()
 		m.history = []string{hintStyle.Render("Conversation cleared.\n")}
 		m.refreshViewport()
 
+	case "/resume":
+		sessions, err := state.ListSessions()
+		if err != nil {
+			m.history = append(m.history, errorStyle.Render("Could not load saved chats: "+err.Error()+"\n"))
+			m.refreshViewport()
+			return nil
+		}
+		if len(sessions) == 0 {
+			m.history = append(m.history, hintStyle.Render("No saved conversations yet. Start chatting and your sessions will be saved automatically.\n"))
+			m.refreshViewport()
+			return nil
+		}
+		if len(parts) > 1 {
+			arg := strings.TrimSpace(strings.Join(parts[1:], " "))
+			if idx, err := strconv.Atoi(arg); err == nil {
+				if idx >= 1 && idx <= len(sessions) {
+					m.resumeSession(sessions[idx-1])
+					m.refreshViewport()
+					m.viewport.GotoBottom()
+					return nil
+				}
+				m.history = append(m.history, errorStyle.Render(fmt.Sprintf("Choose 1–%d.\n", len(sessions))))
+				m.refreshViewport()
+				return nil
+			}
+			for _, s := range sessions {
+				if s.ID == arg {
+					m.resumeSession(s)
+					m.refreshViewport()
+					m.viewport.GotoBottom()
+					return nil
+				}
+			}
+			m.history = append(m.history, errorStyle.Render("Session not found: "+arg+"\n"))
+			m.refreshViewport()
+			return nil
+		}
+		m.resumeList = sessions
+		m.resumeCursor = 0
+		m.state = stateResumeSelect
+		m.refreshViewport()
+		m.viewport.GotoBottom()
+		return nil
+
 	case "/models":
+		if len(parts) > 1 {
+			m.switchModelByArg(strings.Join(parts[1:], " "))
+			return nil
+		}
 		m.history = append(m.history, hintStyle.Render("Fetching available models...\n"))
 		m.refreshViewport()
 		client := m.client
@@ -837,24 +1235,43 @@ LLM which identifies the root cause and provides corrected code.
 			m.refreshViewport()
 			return nil
 		}
-		arg := strings.Join(parts[1:], " ")
-		if idx, err := strconv.Atoi(strings.TrimSpace(arg)); err == nil {
-			if len(m.modelList) == 0 {
-				m.history = append(m.history, errorStyle.Render("Run /models first.\n"))
-				m.refreshViewport()
-				return nil
+		m.switchModelByArg(strings.Join(parts[1:], " "))
+
+	case "/remove", "/resmove":
+		target := m.cfg.Model
+		if len(parts) > 1 {
+			arg := strings.TrimSpace(strings.Join(parts[1:], " "))
+			if idx, err := strconv.Atoi(arg); err == nil {
+				if len(m.modelList) == 0 {
+					m.history = append(m.history, errorStyle.Render("Run /models first to pick by number, or pass the model name.\n"))
+					m.refreshViewport()
+					return nil
+				}
+				if idx < 1 || idx > len(m.modelList) {
+					m.history = append(m.history, errorStyle.Render(fmt.Sprintf("Choose 1–%d.\n", len(m.modelList))))
+					m.refreshViewport()
+					return nil
+				}
+				target = m.modelList[idx-1]
+			} else {
+				target = arg
 			}
-			if idx < 1 || idx > len(m.modelList) {
-				m.history = append(m.history, errorStyle.Render(fmt.Sprintf("Choose 1–%d.\n", len(m.modelList))))
-				m.refreshViewport()
-				return nil
-			}
-			arg = m.modelList[idx-1]
 		}
-		m.client.SetModel(arg)
-		m.cfg.Model = arg
-		m.history = append(m.history, successStyle.Render(fmt.Sprintf("✓ Switched to: %s\n", arg)))
+		if strings.TrimSpace(target) == "" {
+			m.history = append(m.history, errorStyle.Render("No model selected to remove.\n"))
+			m.refreshViewport()
+			return nil
+		}
+		m.pendingRemoveModel = target
+		m.state = stateRemoveConfirm
+		m.history = append(m.history,
+			errorStyle.Render(fmt.Sprintf("⚠ Are you sure you want to permanently delete %q from your computer?\n", target))+
+				hintStyle.Render("   This will remove the downloaded model files from Ollama and cannot be undone.\n")+
+				toolStyle.Render("   Press Y to delete  •  N or Esc to cancel\n"),
+		)
 		m.refreshViewport()
+		m.viewport.GotoBottom()
+		return nil
 
 	case "/file":
 		if len(parts) < 2 {
@@ -1019,6 +1436,7 @@ LLM which identifies the root cause and provides corrected code.
 		m.currentResp.Reset()
 		m.refreshViewport()
 		m.viewport.GotoBottom()
+		m.persistSession()
 		m.state = stateStreaming
 		streamCmd, ss := startStream(m.client, m.messages, m.cfg.SystemPrompt)
 		m.stream = ss
@@ -1129,6 +1547,7 @@ LLM which identifies the root cause and provides corrected code.
 		m.currentResp.Reset()
 		m.refreshViewport()
 		m.viewport.GotoBottom()
+		m.persistSession()
 		m.state = stateStreaming
 		streamCmd, ss := startStream(m.client, m.messages, m.cfg.SystemPrompt)
 		m.stream = ss

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/gurtej9602/ollama-cli/internal/state"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 )
@@ -30,11 +31,18 @@ func Execute() {
 	}
 }
 
+func defaultModelName() string {
+	if last := state.GetLastModel(); last != "" {
+		return last
+	}
+	return "llama3.2"
+}
+
 func init() {
 	cobra.OnInitialize(initConfig)
 
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file (default: $HOME/.ollamacli.yaml)")
-	rootCmd.PersistentFlags().StringP("model", "m", "llama3.2", "Ollama model to use")
+	rootCmd.PersistentFlags().StringP("model", "m", defaultModelName(), "Ollama model to use")
 	rootCmd.PersistentFlags().StringP("host", "H", "http://localhost:11434", "Ollama host URL")
 
 	viper.BindPFlag("model", rootCmd.PersistentFlags().Lookup("model"))
@@ -55,7 +63,7 @@ func initConfig() {
 		viper.SetConfigName(".ollamacli")
 	}
 
-	viper.SetDefault("model", "llama3.2")
+	viper.SetDefault("model", defaultModelName())
 	viper.SetDefault("host", "http://localhost:11434")
 	viper.SetDefault("system_prompt", `You are Creepers-AI-G1, an intelligent, helpful, and highly skilled AI assistant created by Love.
 
